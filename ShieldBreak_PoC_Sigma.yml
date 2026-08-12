@@ -1,0 +1,105 @@
+title: WER Abuse - Windows Error Reporting Spawns Shell as SYSTEM (ShieldBreak/Cloud Files LPE)
+id: 7f3a1c2e-84b9-4d5f-9e2a-1c3b7f4d8e9a
+status: experimental
+description: |
+    Detects privilege escalation via Windows Error Reporting (WER) abuse using the
+    Cloud Files API + CLFS TOCTOU symlink race technique (ShieldBreak pattern).
+
+    The exploit chain:
+      1. Attacker registers a malicious Cloud Files provider under a GUID-named directory
+      2. Creates Object Manager symlinks to direct Defender's scan path (WD_TARGET/WD_SHADOW)
+      3. Copies a real DLL as an NTFS Alternate Data Stream (ADS) bait
+      4. Triggers a Defender scan, then performs a CLFS log lock + symlink swap mid-scan
+      5. Defender (SYSTEM) is redirected to operate on a System32 DLL's ADS
+      6. WER crash handler (wermgr.exe) is leveraged to spawn an interactive SYSTEM shell
+
+    The invariant detection signal is wermgr.exe spawning an interactive shell process
+    as a machine/SYSTEM account — legitimate WER never does this.
+
+references:
+    - https://git.projectnightcrawler.dev/NightmareEclipse/ShieldBreak (POC reference)
+    - https://attack.mitre.org/techniques/T1068/
+    - https://attack.mitre.org/techniques/T1574/
+    - https://attack.mitre.org/techniques/T1055/
+
+author: Jon Wilson
+date: 2026-08-12
+modified: 2026-08-12
+
+tags:
+    - attack.privilege_escalation
+    - attack.t1068          # Exploitation for Privilege Escalation
+    - attack.t1574          # Hijack Execution Flow (Cloud Files/DLL sideload path)
+    - attack.t1055          # Process Injection (ADS-based payload delivery)
+    - attack.defense_evasion
+    - attack.t1036.005      # Masquerading: Match Legitimate Name or Location (System32 DLL ADS)
+
+logsource:
+    category: process_creation
+    product: windows
+
+detection:
+    # PRIMARY SIGNAL — Tier 1 (high fidelity, survives POC weaponization changes)
+    # wermgr.exe spawning an interactive shell as SYSTEM/machine account
+    # Invariant: legitimate WER behavior submits crash telemetry, shell spawn is abnormal behavior
+    selection_wer_shell:
+        ParentImage|endswith: '\wermgr.exe'
+        Image|endswith:
+            - '\cmd.exe'
+            - '\powershell.exe'
+            - '\conhost.exe'
+            - '\pwsh.exe'
+
+    # SUPPORTING SIGNAL — Tier 2 (adds confidence, may not fire)
+    # wermgr.exe itself spawned by svchost.exe as SYSTEM with -upload flag
+    # The -upload argument is used by the exploit; normal WER behavior uses -queuereporting
+    selection_wer_upload:
+        Image|endswith: '\wermgr.exe'
+        ParentImage|endswith: '\svchost.exe'
+        CommandLine|contains: '-upload'
+        User|contains:
+            - 'SYSTEM'
+            - 'AUTHORITY'
+
+    # FALSE POSITIVE REDUCTION — exclude known legitimate WER reporting paths
+    # Note: legitimate wermgr -upload does not spawn child processes
+    filter_legitimate_wer:
+        ParentCommandLine|contains:
+            - '-queuereporting'
+            - '-queuereporting_svc'
+
+    condition: selection_wer_shell and not filter_legitimate_wer
+
+falsepositives:
+    - Unknown — wermgr.exe spawning cmd.exe/powershell.exe is not observed in
+      legitimate Windows behavior. Treat all matches as high priority.
+    - Highly customized WER configurations in enterprise environments may
+      theoretically trigger on error-reporting automation scripts, but this
+      is extremely rare. Validate any match before dismissing.
+
+level: high
+
+# DEPLOYMENT PREREQUISITES
+# ─────────────────────────────────────────────────────────
+# For Sysmon backends:
+#   - Sysmon Event ID 1 (Process Creation) must be enabled
+#   - Sysmon config must NOT exclude conhost.exe from ProcessCreate logging
+#     (SwiftOnSecurity's default config excludes conhost.exe, filter is encouraged to be removed but understanding it can generate a lot of noise)
+#   - Event ID 11 (FileCreate) recommended but not required for this rule
+#   - Event ID 7 (ImageLoad) NOT required — rule works without it
+#
+# For Windows Security Log backends (no Sysmon):
+#   - Audit Process Creation must be enabled:
+#       auditpol /set /subcategory:"Process Creation" /success:enable
+#   - Command-line logging must be enabled via GPO:
+#       Computer Config > Admin Templates > System > Audit Process Creation
+#       > "Include command line in process creation events" = Enabled
+#   - Without both settings, this rule produces ZERO coverage
+#
+# FIELD NAME MAPPING BY BACKEND
+# ─────────────────────────────────────────────────────────
+# Sysmon (XmlWinEventLog):       Image, ParentImage, CommandLine, User
+# WinEventLog Security (4688):   New_Process_Name, Creator_Process_Name,
+#                                 Process_Command_Line, Account_Name
+# MDE (DeviceProcessEvents):     FileName, InitiatingProcessFileName,
+#                                 ProcessCommandLine, AccountName
